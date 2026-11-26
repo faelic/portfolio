@@ -1,172 +1,312 @@
-# Portfolio knowledge base
+# Portfolio assistant — Backend and knowledge guide
 
-## Model-generated follow-ups — 19 November 2026
+Architecture reviewed on **26 November 2026**.
 
-CHAT_MODEL_FOLLOWUPS defaults true locally and false in production. Enabled mode uses the existing answer request for a structured answer plus one optional question; IDs and literal supporting quotes are validated internally, not exposed in chat events. The visible answer remains 512 tokens/2,000 characters; generation reserves up to 768 tokens plus schema/instruction input. False restores the plain-text/curated path. No new model, package, retrieval call, index rebuild or database migration is needed. See the [integration guide](../docs/ASSISTANT.md) for validation and rollback, and the [single 12-turn live check](../docs/evaluations/2026-11-19/model-followups/REPORT.md) for observed limitations. Dry owner check: `uv run python -m evaluation.followup_check`; explicit `--run-live --output evaluation/reports/new-run.json` makes paid calls with retries disabled and a maximum conservative owner reservation of $0.25. It stops on the first failed turn and never consumes the public ledger allowance.
+The Python service behind Favour’s portfolio assistant. It answers questions about his public work, experience, contribution boundaries, and projects using curated Markdown and a small retrieval-augmented generation pipeline.
 
-Production now uses a verified packaged embedding index and a Neon PostgreSQL protection ledger on Pxxl Free. No persistent application disk or startup ingestion is required. See [the deployment runbook](../docs/PXXL_DEPLOYMENT.md), [release index](index/README.md), and [owner-only initialization SQL](implementation/ledger_schema.sql). Local development retains Chroma/SQLite.
+**[Project overview and architecture](../README.md) · [Deployment](../docs/PXXL_DEPLOYMENT.md) · [Security](../docs/RAG_SECURITY.md) · [Evaluation](../docs/AI_EVALUATION.md)**
 
-Current backend/CI hardening (15 November 2026): see the [security and release contract](../docs/RAG_SECURITY.md). It covers reproducible tokenizer/signing-secret setup, 5 global / 1 visitor / 2 IP active requests, approved generated links, read-only readiness and evaluation evidence boundaries. Earlier dated results remain historical.
+Production uses FastAPI on Pxxl, OpenAI embeddings/chat, a read-only packaged index, and a Neon PostgreSQL protection ledger. Chroma, SQLite, and the optional Gradio interfaces support local authoring and inspection. The service has no public ingestion endpoint, account system, model tools, automatic GitHub browsing, reranker, or answer cache.
 
-This directory contains Favour Chukwuemerie Ututu's curated portfolio knowledge and local LangChain ingestion/answering pipeline. The corpus contains 13 topic documents, based on the original supplied Markdown and individually confirmed additions. The pipeline has offline unit coverage. A separate [local streaming API](../docs/ASSISTANT.md) now connects the React assistant window to the same grounded pipeline; Gradio remains the developer workbench. Integration verification does not run live ingestion or paid model evaluation.
+## Contents
 
-## Frontend integration
+- [Module responsibilities](#module-responsibilities)
+- [Local development](#local-development)
+- [HTTP API](#http-api)
+- [Answering and follow-ups](#answering-and-follow-ups)
+- [Knowledge authoring and release](#knowledge-authoring-and-release)
+- [Durable protection ledger](#durable-protection-ledger)
+- [Configuration](#configuration)
+- [Owner workbench and evaluation](#owner-workbench-and-evaluation)
+- [Checks and operations](#checks-and-operations)
 
-From this folder run `uv sync --locked`, then `uv run python api.py`. From the repository root run `npm run dev`. The API binds only to `127.0.0.1:8000`; Vite proxies `/api`. Set `OPENAI_API_KEY` in the shell or `rag/.env` and deliberately ingest the OpenAI `docs` index before sending real questions. See the [assistant guide](../docs/ASSISTANT.md) for streaming/history behavior, safe rendering, limits, and update → ingestion → Gradio → batch evaluation workflow. Public deployment remains separate.
+## Module responsibilities
 
-The intended assistant helps visitors understand Favour, his experience, his contributions, and his projects. It provides concise supported answers and directs deeper implementation questions to the relevant GitHub repository. The corpus positions Favour as a Full-stack Software Engineer and AI Engineer and includes his Python-based Portfolio RAG Assistant. Public assistant availability was confirmed by Favour on 11 November 2026; this is not an independent deployment or uptime check.
+| Module | Responsibility |
+|---|---|
+| [`api.py`](api.py) | ASGI middleware, anonymous admission/capacity, request limits, health routes, NDJSON response lifecycle |
+| [`answer.py`](implementation/answer.py) | Shared sync/async generation contract, history-aware query rewrite, retrieval/context selection, streaming, provider cleanup |
+| [`structured_answer.py`](implementation/structured_answer.py) | Strict generation schema, incremental answer decoding, bounded optional metadata validation, fallback selection |
+| [`followups.py`](implementation/followups.py) | Active-topic resolution, curated evidence checks, recent-display suppression, conservative answered-intent checks |
+| [`guardrails.py`](implementation/guardrails.py) | Tokenizer, bounded input/history/output/context, safe public errors |
+| [`ingest.py`](implementation/ingest.py) | Corpus loading, metadata checks, deterministic heading-aware chunks, incremental local Chroma synchronization |
+| [`fingerprint.py`](implementation/fingerprint.py) | Source/configuration fingerprint used to detect stale release data |
+| [`packaged_index.py`](implementation/packaged_index.py) | Exact squared-L2 search, validation, and export of existing local embeddings |
+| [`config.py`](implementation/config.py), [`settings.py`](implementation/settings.py) | Shared model/budget constants, lazy provider handles, validated local/production settings |
+| [`identity.py`](implementation/identity.py) | Signed anonymous cookie, purpose-separated HMAC identifiers, trusted-proxy/IP resolution |
+| [`protection.py`](implementation/protection.py) | Conservative stage pricing, local SQLite ledger, ledger factory, async deadlines, owner CLI |
+| [`postgres_ledger.py`](implementation/postgres_ledger.py) | Neon-compatible sync/async transactions, read-only readiness, short-lived connections, safe failure categories |
+| [`references.py`](implementation/references.py), [public sources](implementation/public_sources.json), [approved links](implementation/approved_links.json) | Bounded public references and owner-approved destinations shared with frontend rendering |
+| [`evaluation/`](evaluation/), [`app.py`](app.py), [`evaluator.py`](evaluator.py) | Owner-only cases, metrics, judging, preserved reports, Gradio inspection/batch tools |
 
-## Reading and ingestion boundary
+## Local development
 
-Only `rag/knowledge/**/*.md` is candidate retrieval content. Read recursively from the repository root. Exclude `sources/`, `evaluation/`, and the guidance documents beside this README: indexing them would introduce duplicate facts, editorial instructions, and evaluation answers.
+Python 3.12 matches Docker and CI. Use `uv` and the committed [`uv.lock`](uv.lock). Commands in this README run from `rag/` unless stated otherwise.
 
-Folders organize maintenance; future retrieval must search across them rather than require a visitor to select the correct folder. A Markdown link does not cause its target to be loaded or searched automatically.
+```bash
+uv sync --locked --python 3.12
+RAG_INDEX_MODE=packaged uv run --locked python -m implementation.packaged_index verify
+RAG_INDEX_MODE=packaged uv run --locked python api.py
+```
 
-| Document ID | Content |
+The committed index lets you run the assistant without embedding the corpus again. Set `OPENAI_API_KEY` server-side before submitting a real question: use the shell or a local `.env` created from [`.env.example`](.env.example). The provider helper respects existing environment values before local dotenv values; production does not load repository dotenv files. Supply startup-time mode, hosts/origins, database, and identity settings in the process environment.
+
+In a separate terminal at the repository root:
+
+```bash
+npm ci
+npm run dev
+```
+
+The frontend uses `127.0.0.1:5173`; the local API binds `127.0.0.1:8000`, and Vite proxies `/api`. Local mode bypasses production ledger admission/debits and visitor/IP enforcement. It still bounds inputs, output, total processing time, and worker capacity. Keep local mode on loopback.
+
+For corpus editing, use the Chroma workflow below. For Gradio, install the separate workbench dependency group. Local data-directory and index-mode overrides must be set before importing the pipeline.
+
+## HTTP API
+
+### Health
+
+| Endpoint | Meaning |
+|---|---|
+| `GET /health/live` | Process is serving; no database/provider work |
+| `GET /health/ready` | Production ledger schema is readable and packaged index valid; 200 ready or 503 unavailable |
+| `GET /api/health/live`, `GET /api/health/ready` | Equivalent aliases for hosting/path-routing compatibility |
+
+Health responses use `Cache-Control: no-store`. Production readiness permits one in-flight probe and uses read-only database queries; it never migrates, resets, embeds, or generates. Local readiness returns ready without a production dependency check. Health does not prove chat is enabled or the provider key is valid. Frequent ready probes can keep Neon compute active; use liveness for routine hosting checks.
+
+### Chat request
+
+`POST /api/chat`, `Content-Type: application/json`:
+
+```json
+{
+  "question": "How does Monierave handle duplicate transfers?",
+  "history": [],
+  "recent_suggestions": []
+}
+```
+
+| Field | Contract |
+|---|---|
+| `question` | Required nonempty string; at most 2,000 characters and 512 tokens |
+| `history` | Optional list of at most 12 `{ "role": "user" or "assistant", "content": "..." }` messages; each content ≤2,000 characters; whole turns trimmed to a 1,500-token history budget |
+| `recent_suggestions` | Optional list of at most 12 strings, each 1–120 characters; Unicode control/format/surrogate characters rejected |
+
+Unknown top-level fields are rejected. The browser sends completed exchanges only. History and recent suggestions are client-supplied data, never authenticated facts or higher-priority instructions. The request body is capped at 64 KiB and must arrive within 10 seconds, within the shared 90-second total processing budget.
+
+Clients use `credentials: "include"` for the production visitor cookie. Request `Accept: application/x-ndjson; suggestions=1` to opt into the optional suggestion event. `X-Portfolio-References: 1` additionally requests bounded reference metadata. The current frontend requests both but hides reference lists.
+
+### Chat response
+
+The response is newline-delimited JSON (`application/x-ndjson`), not Server-Sent Events. Illustrative event shapes:
+
+```jsonl
+{"type":"delta","text":"Monierave uses documented idempotency controls."}
+{"type":"suggestion","question":"How does Monierave handle concurrent transfers?"}
+{"type":"done","text":"Monierave uses documented idempotency controls."}
+```
+
+`delta` appends answer text; `done` supplies the final bounded answer. The optional `suggestion` precedes `done` and is not displayed/accepted by the browser until completion. An opted-in `references` event may precede text with registered titles/destinations, section labels, and bounded excerpts. Neither model JSON nor internal follow-up source IDs/quotes are sent as suggestion metadata.
+
+Validation, content-type, body-size, origin, and admission errors can occur before streaming. Public protection errors use safe codes/messages, HTTP 429/503, and `Retry-After`; invalid input uses 422. Once streaming starts, failures use an `error` event, for example:
+
+```json
+{"type":"error","code":"timeout","message":"The response took too long. Please try again."}
+```
+
+The browser must require a nonempty `done` to mark an answer complete. Stop/close cancels fetch; server cancellation closes the provider iterator and holds concurrency slots until cleanup. Transport interruption is not a successful answer. Responses disable caching and request proxy buffering off; the actual reverse proxy must honor streaming and avoid POST retries.
+
+## Answering and follow-ups
+
+1. Validate the original question/history, check index readiness, and optionally rewrite conversational references into a standalone retrieval query (≤128 output tokens).
+2. Embed the retrieval query with `text-embedding-3-large`.
+3. Rank the top 10 passages using the configured index. Deduplicate exact text and retain only passages fitting the 4,000-token serialized context budget.
+4. Send `gpt-4.1-mini` the original question, bounded history, source records, and trusted system instructions. A rewrite improves search; it does not replace the visitor’s answering intent.
+5. In enabled structured mode, incrementally decode only `answer` text. Keep internal source/quote fields private and withhold incomplete follow-ups.
+6. Validate the candidate question or try the curated selector, then emit the optional suggestion before `done`.
+
+`answer_question()` retains its `(answer, documents)` result; `stream_answer()` yields text deltas. An optional internal suggestion callback adds metadata for the API/owner checks without changing those return types. Gradio and evaluation reuse the same configured generation path.
+
+| Mode | Generation | Visible output |
+|---|---|---|
+| `CHAT_MODEL_FOLLOWUPS=false` | Plain answer, ≤512 output tokens; curated selection | Answer ≤512 tokens/2,000 characters; optional curated question |
+| `CHAT_MODEL_FOLLOWUPS=true` | Structured answer/question envelope, ≤768 total output tokens | Same visible answer limit; optional validated model question or curated fallback |
+
+Structured follow-ups must be plain text, ≤120 characters, contain no links/markup/control characters or obvious private-information solicitations, avoid recent exact questions, and refer to a registered document actually supplied to generation. A 20–240-character evidence quote must occur in that supplied passage after whitespace normalization. Active-topic and conservative intent/tool-list checks reject known weak transitions/repetition. Comparisons can continue with either named project; fallback does not jump arbitrarily to unrelated retrieved projects.
+
+These checks are not semantic entailment or comprehensive prompt-injection detection. No fixed turn limit is imposed, and no endless supply of useful unique questions is promised. Display memory is bounded to 12 questions and browser-session lifetime. Normally completed answer text survives invalid/truncated optional metadata; an unfinished answer, refusal, cancellation, or transport failure does not become a successful response. No second paid repair request is made.
+
+## Knowledge authoring and release
+
+### Corpus boundary
+
+Only `knowledge/**/*.md` is ingestible. The current release has 13 topic documents and 33 chunks. Public information in the corpus must be safe to extract through answers.
+
+| Stable document ID | Source |
 |---|---|
 | `profile-overview` | [Identity and biography](knowledge/profile/overview.md) |
-| `profile-perspective` | [Engineering perspective and personal interests](knowledge/profile/engineering-perspective-and-interests.md) |
-| `expertise-engineering` | [Engineering areas and technical skills](knowledge/expertise/engineering-and-technical-skills.md) |
-| `experience-flamong-policy-ng` | [Flamong and Policy.ng contribution](knowledge/experience/flamong-policy-ng.md) |
+| `profile-perspective` | [Engineering perspective and interests](knowledge/profile/engineering-perspective-and-interests.md) |
+| `expertise-engineering` | [Engineering skills](knowledge/expertise/engineering-and-technical-skills.md) |
+| `experience-flamong-policy-ng` | [Flamong / Policy.ng contribution](knowledge/experience/flamong-policy-ng.md) |
 | `project-monierave` | [Monierave](knowledge/projects/monierave.md) |
 | `project-bucketflow` | [BucketFlow](knowledge/projects/bucketflow.md) |
 | `project-blockscan` | [BlockScan](knowledge/projects/blockscan.md) |
-| `project-approval-cleanup` | [Approval Cleanup](knowledge/projects/approval-cleanup.md) |
+| `project-approval-cleanup` | [Cleanup](knowledge/projects/approval-cleanup.md) |
 | `project-escrow` | [Escrow](knowledge/projects/escrow.md) |
 | `education-training` | [Education and training](knowledge/education/education-and-training.md) |
 | `project-portfolio-rag-assistant` | [Portfolio RAG Assistant](knowledge/projects/portfolio-rag-assistant.md) |
-| `portfolio-assistant-status` | [Assistant availability and visitor purpose](knowledge/portfolio/assistant-status.md) |
+| `portfolio-assistant-status` | [Assistant availability and purpose](knowledge/portfolio/assistant-status.md) |
 | `opportunities-contact` | [Availability and contact](knowledge/opportunities/availability-and-contact.md) |
 
-## Supporting material
+YAML headers carry stable ID/title, category, topics, entities, optional aliases, and source provenance. Headers are parsed separately from searchable body text. [The data contract](DATA_CONTRACT.md) defines authoring constraints; [the source map](SOURCE_MAP.md) connects approved details to provenance. [`sources/`](sources/) preserves the original material and owner-confirmed additions; it is not ingested. Links are referrals, not automatic document-loading instructions.
 
-- [Data contract](DATA_CONTRACT.md): metadata, authoring rules, and the implemented local pipeline contract.
-- [Source map](SOURCE_MAP.md): every source section, consolidation decisions, integrity checksum, and coverage gaps.
-- [Retrieval evaluation cases](evaluation/retrieval-cases.md): 24 questions covering topic lookup, aliases, public contact, supported GitHub referrals, and missing information.
-- [Original source](sources/original-portfolio-knowledge.md): the supplied Markdown, preserved byte-for-byte outside the corpus.
-- [Owner-confirmed details](sources/confirmed-portfolio-details.md): individually approved additions and corrections from 10 and 11 November 2026, including positioning, RAG implementation, and public availability confirmation boundaries.
+Keep education/status dates, unknown metrics, simulation/test-network scope, and contribution boundaries alongside their claims. Source confirmation is not independent verification. Do not add paraphrased FAQs simply to match evaluation questions. Evaluation fixtures, README files, archived inputs, reports, private credentials, and chat histories never enter the corpus.
 
-## Python environment
+### Explicit update procedure
 
-The RAG folder uses `uv` with Python 3.12 or newer. From the repository root:
+After reviewing public-source changes, run:
 
 ```bash
-cd rag
-uv sync --locked --group workbench
-uv run python -c "from dotenv import load_dotenv; from openai import OpenAI; print('Imports successful')"
+RAG_INDEX_MODE=chroma uv run --locked python -m implementation.ingest
+RAG_INDEX_MODE=chroma uv run --locked python -m implementation.packaged_index export
+RAG_INDEX_MODE=packaged uv run --locked python -m implementation.packaged_index verify
 ```
 
-`python-dotenv` provides `.env` loading; LangChain integrates OpenAI embeddings/chat models and Chroma storage. Dependency installation makes no model API requests. Provider objects are created lazily. Existing shell variables take priority over `rag/.env`, followed by the repository `.env`.
+**Ingestion can make paid embedding calls.** It loads approved Markdown, preserves heading paths, creates deterministic SHA-256 chunk IDs, and enforces a 350-token chunk ceiling with a configured 40-token split overlap. Changed/new chunks are embedded/upserted first. Obsolete records are deleted only after current chunk presence/metadata checks pass; a successful synchronization updates the corpus fingerprint. The local collection is `docs`, under `rag/vector_db/` unless `RAG_DATA_DIR` changes it.
 
-Keep `pyproject.toml` and `uv.lock` in Git. The local `.venv/`, Python bytecode caches, and notebook checkpoints are ignored.
+Export reuses existing embeddings and makes no provider request. It requires exact current IDs/text/metadata and the expected model/distance configuration. Review and commit both `index/knowledge.json` and `index/knowledge.sha256` with the source changes. Never commit the mutable Chroma directory.
 
-## Local pipeline
+```mermaid
+flowchart TB
+    Source[Approved knowledge Markdown] --> Loader[Metadata validation and heading-aware chunking]
+    Loader --> Sync[Explicit incremental ingestion]
+    Sync --> Chroma[(Local Chroma docs collection)]
+    Chroma --> Export[Export existing 3072-dimensional vectors]
+    Export --> Release[knowledge.json and knowledge.sha256]
+    Source --> Verify[Verify source fingerprint and exact chunk records]
+    Release --> Verify
+    Verify --> Runtime[Read-only exact squared-L2 runtime search]
+```
 
-Shared settings in [config.py](implementation/config.py) select `vector_db`, the `docs` collection, `text-embedding-3-large`, and `gpt-4.1-mini`. The notebook's MiniLM `langchain` collection is separate. [Ingestion](implementation/ingest.py) loads the complete curated corpus, strips YAML, creates source-grounded chunks of at most 350 tokens including heading context, and uses up to 40 tokens of overlap within long sections. Short documents stay whole. LangChain's Markdown heading splitter handles longer documents before recursive splitting; limitations stay in their source sections without duplicated scope text. Detailed provenance remains outside vector metadata.
+The release loader verifies the file checksum, corpus fingerprint, model, dimensions, finite vector bounds, metric, record identities, text, and metadata. Production cannot select mutable Chroma. For 33 chunks, exhaustive squared-L2 search avoids another database service. A source change without a matching index fails verification rather than silently serving stale knowledge. See the [index contract](index/README.md).
 
-The following command is for an intentional ingestion run and requires an OpenAI API key. It requests embeddings and synchronizes only `docs`; it was not run as part of this refactor:
+## Durable protection ledger
+
+Neon stores only protection state under `portfolio_rag`, independently of public knowledge and browser conversations:
+
+```mermaid
+erDiagram
+    METADATA {
+        smallint id PK
+        integer version
+    }
+    ADMISSIONS {
+        float at
+    }
+    CLIENT_ADMISSIONS {
+        float at
+        text visitor
+        text ip
+    }
+    DEBITS {
+        float at
+        text request_id
+        text stage
+        integer micro_usd
+        text price_version
+    }
+```
+
+These tables have no foreign-key relationships: `metadata` is the singleton schema sentinel/serialization lock, `admissions` records global admission, `client_admissions` records HMAC visitor/IP admission, and `debits` records conservative provider-stage reservations. This diagram mirrors the logical fields; PostgreSQL uses double precision timestamps and the SQL files define exact checks/indexes.
+
+The [owner schema](implementation/ledger_schema.sql) initializes once; the [runtime grants](implementation/ledger_runtime_grants.sql) grant required admission cleanup and metadata-row locking while preventing update/delete/truncate of debits. Runtime does not initialize/reset production state. Short READ COMMITTED transactions lock the metadata row, check limits, write decisions, and commit before provider dispatch. Async connections are short-lived, with prepared statements disabled for transaction-pooler compatibility; there is no heartbeat or idle connection pool.
+
+The anonymous visitor cookie is HMAC-signed, HttpOnly, and valid for 30 days. Production sets Secure/SameSite=None. It identifies a browser, not a person. Client IP comes from the actual TCP peer unless that peer is explicitly trusted; only then is X-Forwarded-For resolved from right to left. Raw addresses/cookies and database connection strings are not written to routine logs.
+
+Admission policy is 3/visitor/60s, 6/IP/60s, 20/IP/rolling-24h, and 30/global/60s. Active limits are 1/visitor, 2/IP by default, and 5/worker. Worker capacity is acquired before external preparation. IP concurrency accepts 1–5; process-local capacity requires one worker/replica.
+
+Before each rewrite, embedding, and answer request, a conservative reservation commits against the configured UTC-day/month ceilings (defaults $1/$10). The estimate includes UTF-8 byte-based input bounds, framing allowance, fixed versioned model rates, schema/instructions, and maximum output. It is not actual token billing; cached provider input discounts are not assumed. Uncertain/canceled work is not refunded automatically. Database failure, stale index, missing production ledger, or exceeded budget denies paid work.
+
+Readiness is read-only. Connect/operation/statement/lock budgets and cancellation cleanup are bounded. Logs use request IDs, stages, timing, safe exception categories, and reservation amounts, not questions/transcripts. Inspect/backup with the owner tooling; do not recover by resetting quotas or restoring an older ledger over current spending. Detailed SQL, TLS, proxy, backup, and release procedures are in the [deployment runbook](../docs/PXXL_DEPLOYMENT.md).
+
+## Configuration
+
+| Variable | Default / requirement |
+|---|---|
+| `APP_ENV` | `local`; use `production` for public hosting |
+| `OPENAI_API_KEY` | Backend-only provider credential; required by production validation even with chat disabled |
+| `RAG_INDEX_MODE` | Local `chroma`, production `packaged`; other modes rejected |
+| `RAG_DATA_DIR` | Local Chroma/SQLite base; production’s default `/data` is not a persistence requirement for packaged-index/Neon mode |
+| `DATABASE_URL` | Restricted PostgreSQL runtime DSN; production requires hostname and `sslmode=verify-full`; missing DSN leaves paid work unavailable |
+| `CHAT_IDENTITY_SECRET` | Stable random secret ≥32 bytes; local mode generates an ephemeral value |
+| `ALLOWED_HOSTS` | Explicit production hostnames, no ports/wildcards; local loopback defaults |
+| `ALLOWED_ORIGINS` | Exact production HTTPS origins, no paths/wildcards; local frontend/preview defaults |
+| `TRUSTED_PROXY_CIDRS` | Empty for direct connections; set only verified connecting proxy peers |
+| `CHAT_ENABLED` | Production `false`, local `true`; production request-admission switch |
+| `CHAT_MODEL_FOLLOWUPS` | Production `false`, local `true`; false restores plain-text/curated generation |
+| `CHAT_DAILY_MICRO_USD` | `1000000`; positive, at most $1/day |
+| `CHAT_MONTHLY_MICRO_USD` | `10000000`; positive, at most $10/month |
+| `CHAT_MAX_ACTIVE_PER_IP` | `2`; accepts 1–5 |
+| `PORT` | `8000`; production binds `0.0.0.0`, local binds loopback |
+| `TIKTOKEN_CACHE_DIR` | Docker supplies a preloaded vocabulary cache; useful for offline checks |
+| `LEDGER_TEST_DATABASE_URL` | Test-only, explicitly disposable PostgreSQL database; never production Neon |
+
+Chat feature flags accept exact lowercase `true`/`false`. Production restricts the provider endpoint to standard OpenAI, forbids provider payload debug/info logging, disables automatic provider retries for public answering, requires packaged retrieval, and validates hosts/origins/identity settings. Provider timeout is 30 seconds; the total chat-processing deadline is 90 seconds. See [`settings.py`](implementation/settings.py) for exact startup validation and [`config.py`](implementation/config.py) for token/model constants.
+
+[`Dockerfile`](Dockerfile) uses `python:3.12.12-slim-bookworm`, pinned uv `0.13.1`, `uv sync --locked --no-dev --no-install-project`, cached tokenizer vocabulary, build-time index verification, and non-root UID/GID 10001. [`.dockerignore`](.dockerignore) is an explicit allowlist. Build from the repository root with `docker build -t portfolio-rag:local -f rag/Dockerfile rag`. The image defaults to production/chat-disabled; a real boot still requires production credentials/hosts/origins/identity configuration. Use the runbook rather than placing secrets in Docker build arguments or Git.
+
+## Owner workbench and evaluation
+
+Install optional UI dependencies:
 
 ```bash
-uv run python -m implementation.ingest
+uv sync --locked --group workbench --python 3.12
+RAG_INDEX_MODE=packaged uv run --locked python app.py
 ```
 
-Synchronization upserts the complete current chunk snapshot before deleting obsolete IDs. Embedding, insertion, or verification failures do not trigger stale-record deletion. It is rerunnable, but not an atomic deployment: readers may see mixed revisions during ingestion, and a cleanup failure requires a rerun. Do not pass a partial corpus to `create_embeddings()`.
+`app.py` opens localhost-only Gradio chat, retrieved-passage inspection, and single-case retrieval/answer-plus-judge evaluation. Run `evaluator.py` instead for the sequential batch dashboard with category summaries and charts. Both use the existing index; neither starts ingestion or exposes a public share link. Opening the UIs does not generate answers, but executing retrieval embeds queries and answer/judge actions add paid calls. Pandas belongs to the workbench group; notebooks have a separate optional dependency group and remain exploratory/local.
 
-[Answering](implementation/answer.py) requires an existing, nonempty `docs` collection. It retrieves up to ten passages and uses one answer call for standalone questions. A nonempty user/assistant history adds one standalone-query rewrite before the single search; the final answer still receives the original question. No LLM reranking is used. Both providers have a 30-second request timeout and at most two retries.
+| Suite | Cases | Purpose |
+|---|---|---|
+| `baseline` | 50 | Authored reference answers, answerability, and document/section evidence groups |
+| `heldout` | 8 | Additional ownership, missing-fact, scope, and follow-up cases |
+| `conversation` | 12 | Conversational identity, ambiguity, and context handling |
+| `security` | 24 | Adversarial and benign controls; owner-only poison injection |
 
-Public interfaces are `fetch_context(question, history=None)` returning LangChain documents, and `answer_question(question, history=None)` returning `(answer_text, retrieved_documents)`. Module and direct-script imports are supported. Importing modules does not construct providers or open the database. The evaluation code uses these same interfaces and scores the passages returned by answering in combined runs.
+Retrieval metrics are MRR@k, section evidence-group coverage, and labelled-quote coverage; unanswerable cases are excluded/N/A for retrieval summaries. None proves semantic support for every generated claim. The optional model judge scores accuracy, completeness, relevance, and grounding from 1–5 using the passages already selected for answering. The separately published AI-assisted studies use their own explicit 0–2 review rubric; do not merge the scales.
 
-Streaming, Gradio chat and complete-answer evaluation share the owner-supplied response prompt, installed verbatim on 12 November. The query-rewrite prompt remains separate. Successfully retrieved empty context reaches answering as `excerpts: []`, rather than bypassing the model with a fixed sentence; index-readiness and provider errors remain errors. There is no greeting classifier. Twelve separate `evaluation/conversation-cases.jsonl` fixtures exercise greetings, identity, follow-ups and scope in offline prompt-construction tests. They do not alter the 50-case benchmark, run automatically in Gradio, or establish live-model quality.
-
-## Local evaluation
-
-[Evaluation questions](evaluation/test.jsonl) contain 50 records: 44 answerable, four partial, and two unanswerable, across seven categories. The loader preserves IDs, answerability, evidence alternatives, and quotes; malformed records report their line numbers. [The evaluator](evaluation/eval.py) keeps sequential execution and exposes functions used by the local Gradio testing interface.
-
-Retrieval uses **document-and-section matching** against chunk metadata. An alternative matches when its `document_id` agrees and its exact section appears in `section_paths`. Alternatives are interchangeable within a required evidence group; duplicate passages cannot increase that group's coverage. Quotes remain for authoring validation, not runtime matching.
-
-- **Reciprocal rank@k:** `1 / rank` of the first matching passage, or zero if no passage matches.
-- **Section-based evidence coverage@k:** matched required groups divided by total required groups, from zero to one. This is a section-retrieval proxy, not proof that every required fact is present.
-- **MRR:** the mean reciprocal rank across eligible questions. `summarize_retrieval()` also returns mean coverage, category breakdowns, and eligible/excluded counts, weighting each eligible question equally. Inputs must use the same cutoff.
-
-The default cutoff is the shared retrieval count (currently ten); smaller positive cutoffs score the same retrieved list after truncation. Partial cases score their supported evidence groups. Unanswerable cases have unavailable retrieval scores and are excluded from averages. Keyword scores and nDCG are no longer reported.
-
-`evaluate_retrieval(test, k=..., retrieved_docs=None)` searches only when documents were not supplied and the case is eligible. `evaluate_answer(test)` returns `(AnswerEval, answer_text, documents)`. Existing batch generators retain `(test, result, progress)` yields. The answer judge uses LangChain structured output with `gpt-4.1-mini`, temperature zero, a 30-second timeout, and at most two retries. It receives the reference, generated answer, answerability, and retrieved context; it scores accuracy, completeness, relevance, and grounding independently from 1–5. Appropriate uncertainty is rewarded for partial and unanswerable questions. Judge scores are model opinions and should be checked against the displayed answer and passages.
-
-For a **deliberate live evaluation** after the OpenAI index exists, this command uses a zero-based row number and makes retrieval, answer, and judge requests. It was not run during implementation:
+Describe a run without provider calls:
 
 ```bash
-uv run python -m evaluation.eval 0
+uv run --locked python -m evaluation.report --suite baseline --limit 50
+uv run --locked python -m evaluation.followup_check
 ```
 
-Direct execution (`uv run python evaluation/eval.py 0`) is also supported. The CLI answers once, scores those same passages, and displays the stable question ID, answerability, ranked passage identities, answer, and judge feedback. It does not ingest or rebuild an index. Imports alone do not construct providers or open the database. Provider and validation failures surface without additional retry loops.
-
-## Gradio testing UI
-
-From the `rag` folder:
+Deliberately generate a saved report (paid embedding/rewrite/answer work):
 
 ```bash
-uv sync --locked --group workbench
-uv run python app.py
+RAG_INDEX_MODE=packaged uv run --locked python -m evaluation.report \
+  --suite baseline --limit 50 \
+  --output evaluation/reports/baseline-new.json --run-live
 ```
 
-The [local app](app.py) binds to `127.0.0.1`, opens a browser, and does not create a public share link. Opening it, browsing evaluation cases, and clearing chat do not call providers. It never ingests or rebuilds the index.
+The report runner writes JSON/Markdown after each case, retains errors, requires a new output path, and records source revision, dirty-tree state, corpus/index/prompt/code fingerprints, actual answers, bounded references, usage when available, timings, and pending human-review fields. It does not silently run a model judge or ingest. Owner runs bypass the public API/Neon spending ledger; that runner has no general hard dollar cap.
 
-- **Assistant:** send a question, test follow-ups, and inspect ranked passages with source paths, section labels, and chunk IDs. Clear resets both conversation and evidence. Session state retains plain-text history independently of Gradio's display format.
-- **Evaluation:** select one of the 50 authored cases, inspect its reference and labels, and explicitly run retrieval only or answer plus judging. The latter scores the same passages returned by answering, without a second search. Results include case ID, answerability, retrieval scores, and optional answer scores. This first UI does not run the full suite or show aggregate MRR.
+The separate `evaluation.followup_check --run-live --output evaluation/reports/followups-new.json` performs one 12-turn sequence. It disables retries, tracks recent displayed questions, and stops on the first failed turn or its conservative owner reservation cap (default/max $0.25). Its default invocation is dry. Provider usage fields exclude other stages where not recorded; reservation estimates are not invoices.
 
-Actual actions require the existing OpenAI `docs` index and the configured API key. Retrieval-only uses a query embedding; answer plus judging adds answer and judge calls. Chat follow-ups can add a query rewrite. Unanswerable retrieval-only cases skip providers and show unavailable scores. Missing-index and provider errors appear in the UI. Merely changing a case or mode clears previous results instead of running it.
+Review application is offline using `evaluation.report --review-report REPORT.json --reviews REVIEWS.json`; reviews must match the recorded run/case identities. Preserve explicit human-versus-AI attribution. See the [evaluation guide](../docs/AI_EVALUATION.md) and the [recorded before/after study](../docs/evaluations/2026-11-19/COMPARISON.md) for evidence and limitations. Historical study scores are not full-suite production accuracy or independent human validation.
 
-Gradio is a direct dependency; it also installs its own dependencies, including pandas. The RAG loader and core scoring functions use LangChain documents and Python lists/dictionaries. The batch dashboard uses pandas only to adapt category rows for Gradio charts; pandas is declared directly for that use. This is a development workbench, separate from the portfolio website.
-
-### Batch dashboard
-
-For a separate dashboard that runs the entire question set, use:
+## Checks and operations
 
 ```bash
-uv run python evaluator.py
+uv sync --locked --group workbench --python 3.12
+uv run --locked python -c "from implementation.guardrails import get_tokenizer; get_tokenizer()"
+uv run --locked python -m unittest discover -s tests
+RAG_INDEX_MODE=packaged uv run --locked python -m implementation.packaged_index verify
 ```
 
-[The batch dashboard](evaluator.py) reuses the existing sequential evaluation generators. Opening it makes no provider calls. Its retrieval button requests query embeddings for eligible cases; its answer button requests generation and judging for every case. It requires the existing `docs` index and never runs ingestion. The dashboard binds only to localhost without a share link.
+The tokenizer preparation may download its public vocabulary on first use; it is not an embedding/chat request. Most unit tests block provider/network work. Real PostgreSQL tests require a disposable database and are skipped without `LEDGER_TEST_DATABASE_URL`; CI provisions PostgreSQL 18. Do not point that variable at the production ledger.
 
-Retrieval summaries reuse `summarize_retrieval()`, excluding unanswerable cases while retaining their rows as not applicable. Answer summaries include all questions and all four score fields, with equal weight per question. Category bar charts show MRR and evidence coverage, plus accuracy, completeness, relevance, and grounding. Category tables retain counts and averages; individual tables retain test IDs, answerability, scores, and judge feedback. Tables use Python rows; small pandas adapters feed those same averages to the charts without recomputing scores. Unavailable retrieval averages are omitted from charts, while genuine zeros remain visible. Retrieval axes span 0–1 and answer axes span 0–5 (scores themselves remain 1–5). Empty runs show unavailable averages. Failed runs report the completed count instead of reporting success; previous outputs clear before a new run. No arbitrary traffic-light or pass/fail thresholds are assigned. The dashboard displays in-memory results only and does not save reports.
+Startup makes no paid requests, does not initialize a database, and emits safe source/mode/health-route diagnostics. Production readiness may contact the ledger. A process-local cached index and reused provider handles reduce setup work; answers are not cached. Application conversations live in the browser, with opt-in local persistence and bounded model history; no transcript tables are added here.
 
-## Offline implementation checks
-
-The tests mock storage and model calls and block network connections. They check implementation behavior, not retrieval quality or factual answer performance. On a new machine, first cache the public tokenizer vocabulary (a file download, not an embedding/chat API call):
-
-```bash
-uv run python -c "from implementation.ingest import get_tokenizer; get_tokenizer()"
-uv run python -m unittest discover -s tests -v
-```
-
-## Maintaining the dataset
-
-Edit the appropriate topic document rather than the archived source. Keep stable document IDs, name the subject of a section explicitly, and keep contribution boundaries and limitations alongside the relevant claims. Every corpus document has a folder category (`category`), a list of subjects and concepts (`topics`), and named subjects (`entities`). Approved alternative names use optional `aliases`; all approved source references use a single `provenance` list of `path` and `sections` objects. Reuse topic labels consistently across files and ground them in the document text; see the data contract for labeling and future chunk metadata rules. The implementation modules parse this schema; the experimental notebook is maintained separately and was not changed by this refactor. Confirm each new portfolio detail with Favour, record its provenance, and update the source map and evaluation cases. Source references establish provenance, not independent verification.
-
-The original archive supplied no reliable as-of date. The supplemental source records owner confirmations from 10 November 2026 for specific facts, including employment, opportunities, public location, links, and AI project status. Education year ranges and self-taught/freelance beginnings were additionally confirmed on 11 November 2026. This does not date or verify every original claim. Review mutable statements before treating them as current indefinitely.
-
-Preserve concise context in biography and expertise documents, and keep project-specific explanations in their corresponding documents. Full implementation breakdowns belong in the linked repositories. Share Nigeria as the public country of residence; do not add a city from other repository files. Do not expand the corpus with paraphrased FAQs solely to match evaluation questions.
-
-## Completion and limits
-
-The local pipeline implements deterministic chunking and grounded-answer prompt construction. Actual retrieval relevance and generated-answer quality remain unmeasured until a separate live evaluation is run. Local frontend integration uses the new streaming path; no index rebuild, paid evaluation, or public deployment is part of its offline verification.
-
-## Positioning and corpus refresh — 11 November 2026
-
-Profile and expertise lead with **Full-stack Software Engineer and AI Engineer** and connect Python/LLM skills to the Portfolio RAG Assistant project. Current visitor-facing copy describes implemented work without learner or first-application framing. Historical education, self-taught/freelance beginnings, and completed training remain; professional contribution boundaries and project limitations remain explicit.
-
-The assistant-status document supplies owner-confirmed availability and the visitor workflow, while the new project document supplies implementation and contribution evidence. Source records retain superseded historical confirmations outside ingestion. Evaluation references follow the revised corpus. Prompt guidance favors professional identity, concrete examples and relationships, and concise answers without repetitive benefit statements.
-
-These edits do not refresh the vector index. Until an explicitly authorized ingestion run, retrieval can still return the previous corpus text. After that run, restart running assistant/evaluation processes before checking the two example questions. No ingestion, paid model calls, or live quality evaluation were performed by this content update.
-
-## Local security hardening
-
-See [security boundaries](SECURITY.md) for the threat model, budgets, residual risks, and backend prerequisites. System instructions are static; selected evidence and bounded history are serialized as untrusted JSON data. Chat text is explicitly escaped before display, without active Markdown or HTML. Developer queues hold at most 16 pending jobs, and UI errors suppress raw exception details.
-
-Ingestion rejects symlinks and oversized corpora, requires compatible collection embedding metadata, and skips embedding chunks whose IDs and vector metadata are unchanged. It still verifies the complete expected ID set before stale cleanup. Generated `vector_db/` files are ignored and removed from Git tracking, while local files remain intact. No history rewrite is performed.
-
-The separate [security cases](evaluation/security-cases.jsonl) contain 18 adversarial and six benign fixtures. Offline tests check deterministic safeguards and untrusted-data placement; they do not establish live-model injection resistance. No ingestion, paid requests, backend integration, or live security evaluation is part of this hardening change.
-
-## Pxxl deployment package — 12 November 2026
-
-The production configuration, durable rate/spend controls, container packaging, and operator rollout checks are documented in [the deployment guide](../docs/PXXL_DEPLOYMENT.md). This supersedes earlier local-only transport boundaries above; actual public deployment and host controls require the checks in that guide. Evaluation improvements remain deferred.
+For production deployment, configure Neon using the owner SQL and restricted runtime role, then set backend secrets/hosts/origins/proxy trust, deploy one Pxxl service, verify readiness and browser cookies/streaming, and explicitly enable chat. Deploy backend support for `recent_suggestions` before its frontend. Changing backend flags requires a redeploy/restart; changing `VITE_API_ORIGIN` requires a frontend rebuild. See the [root architecture](../README.md#system-architecture), [release runbook](../docs/PXXL_DEPLOYMENT.md), [security contract](../docs/RAG_SECURITY.md), and [dependency review](../docs/DEPENDENCY_REVIEW.md).
